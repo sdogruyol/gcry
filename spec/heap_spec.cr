@@ -1,5 +1,15 @@
 require "./spec_helper"
 
+class Gcry::Heap
+  def large_tail_hint_for_spec(head : Void*) : Void*
+    large_cache_tail_slot(head).value
+  end
+
+  def release_moved_for_spec : Nil
+    release_moved_large
+  end
+end
+
 module ReallocMoveSpec
   # Out of line, so the referents' addresses do not stay in the spec's frame
   # and the moved buffer is what keeps them alive.
@@ -214,6 +224,57 @@ describe Gcry::Heap do
     end
   end
 
+  it "preserves FIFO reuse after removing a large bucket's middle, tail and head" do
+    heap = Gcry::Heap.new
+    begin
+      heap.gc_threshold = UInt64::MAX
+      heap.large_recycle = false
+      heap.large_cache_retain = 64_u64 << 20
+      page = Gcry::Platform.host_page_size
+      x, y, z = 16 * page, 18 * page, 20 * page
+      first = heap.malloc(x)
+      middle = heap.malloc(y)
+      second = heap.malloc(x)
+      tail = heap.malloc(z)
+      {first, middle, second, tail}.each { |ptr| heap.free(ptr) }
+
+      heap.malloc(y).should eq(middle)
+      heap.malloc(z).should eq(tail)
+      heap.free(middle)
+      heap.free(tail)
+      heap.malloc(x).should eq(first)
+      heap.free(first)
+      heap.malloc(x).should eq(second)
+      heap.malloc(x).should eq(first)
+      heap.malloc(y).should eq(middle)
+      heap.malloc(z).should eq(tail)
+      heap.large_free_bytes.should eq(0)
+    ensure
+      heap.destroy
+    end
+  end
+
+  it "forgets a former head's tail hint when that block rejoins the bucket" do
+    heap = Gcry::Heap.new
+    begin
+      heap.gc_threshold = UInt64::MAX
+      heap.large_recycle = false
+      a, b, c, d = StaticArray(Void*, 4).new { heap.malloc(100_000) }
+      {a, b, c}.each { |ptr| heap.free(ptr) }
+      heap.malloc(100_000).should eq(a)
+      heap.free(a)
+      heap.malloc(100_000).should eq(b)
+      heap.malloc(100_000).should eq(c)
+      # a is the head again. Its old tail, c, belongs to the caller.
+      heap.free(d)
+      heap.malloc(100_000).should eq(a)
+      heap.malloc(100_000).should eq(d)
+      heap.large_free_bytes.should eq(0)
+    ensure
+      heap.destroy
+    end
+  end
+
   it "malloc re-zeros large objects taken from the cache" do
     heap = Gcry::Heap.new
     begin
@@ -308,6 +369,47 @@ describe Gcry::Heap do
   end
 
   {% if flag?(:linux) %}
+    it "repairs the head's hint when a best-fit recycle takes the tail" do
+      heap = Gcry::Heap.new
+      begin
+        heap.gc_threshold = UInt64::MAX
+        heap.large_recycle = true
+        heap.large_recycle_budget = UInt64::MAX
+        page = Gcry::Platform.host_page_size
+        head = heap.malloc(22 * page)
+        tail = heap.malloc(20 * page)
+        heap.free(head)
+        heap.free(tail)
+        heap.large_tail_hint_for_spec(head).should eq(tail)
+        heap.malloc(19 * page)
+        heap.large_recycles.should eq(1)
+        heap.large_tail_hint_for_spec(head).should eq(head)
+      ensure
+        heap.destroy
+      end
+    end
+
+    it "repairs the head's hint when releasing a tail whose pages moved" do
+      heap = Gcry::Heap.new
+      begin
+        heap.gc_threshold = UInt64::MAX
+        heap.realloc_in_place = false
+        heap.realloc_move = true
+        head = heap.malloc(400_000)
+        tail = heap.malloc(400_000)
+        heap.realloc(tail, 800_000)
+        heap.realloc_moves.should eq(1)
+        heap.free(head)
+        heap.free(tail)
+        heap.large_tail_hint_for_spec(head).should eq(tail)
+        heap.release_moved_for_spec
+        heap.is_heap_ptr(tail).should be_false
+        heap.large_tail_hint_for_spec(head).should eq(head)
+      ensure
+        heap.destroy
+      end
+    end
+
     # Recycling hands a cached chunk's pages to a new block at an address the
     # kernel picks: a stale pointer to the dead block must not name the new
     # one (that kept Revcomp's 65 MB strings alive), the new block reads

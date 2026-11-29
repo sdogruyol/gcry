@@ -590,7 +590,8 @@ module Gcry
     # Not a `ChunkHeader` field: every chunk would pay for it, the header is
     # full at 32 bytes, and 40 would put every small chunk's first block off
     # its 16-byte alignment. Sixteen bytes here keep the large block header
-    # and the object behind it 16-aligned; the second word is unused. Small
+    # and the object behind it 16-aligned. A large free bucket's head stores
+    # its tail hint in the second word (`Heap#large_cache_tail_slot`). Small
     # chunks have no back-link, and nothing needs one: only a large chunk
     # leaves the list on its own (a trim, a recycle); the sweep drops small
     # chunks inside the walk that rebuilds the list.
@@ -676,6 +677,27 @@ module Gcry
       else
         Atomic::Ops.atomicrmw(LLVM::AtomicRMWBinOp::And, flags, ~flag,
           LLVM::AtomicOrdering::Monotonic, false)
+      end
+    end
+
+    # High flag bits in regular small chunks are the low 16 bits of their
+    # position in the class directory. Large chunks use this space for their
+    # grow extent. The address check handles both recycled keys and heaps with
+    # more than 65536 chunks in one class.
+    POOL_POSITION_STRIDE = 65_536
+
+    def self.pool_position(chunk : ChunkHeader*) : Int32
+      (Atomic::Ops.load(pointerof(chunk.value.@flags), :monotonic, false) >> 16).to_i32
+    end
+
+    def self.set_pool_position(chunk : ChunkHeader*, index : Int32) : Nil
+      field = pointerof(chunk.value.@flags)
+      old = Atomic::Ops.load(field, :monotonic, false)
+      bits = index.to_u32 << 16
+      loop do
+        value = (old & 0xFFFF_u32) | bits
+        old, ok = Atomic::Ops.cmpxchg(field, old, value, :release, :monotonic)
+        return if ok
       end
     end
 

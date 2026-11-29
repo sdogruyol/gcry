@@ -78,6 +78,22 @@ module Gcry
     end
   end
 
+  # Regular small chunks of one size and pointer kind. The live list lock
+  # protects membership. The low 16 bits of the position live in the chunk
+  # flags, so removal checks one entry per 65536 chunks of this class.
+  struct BitmapClassDirectory
+    MIN_CAPACITY = 8
+
+    property entries = Pointer(ChunkHeader*).null
+    property count = 0
+    property capacity = 0
+    property fallback = false
+  end
+
+  # Keep small bursts exact; overflow falls back to one class-local rebuild.
+  POOL_CHANGES = 4
+  alias PoolChanges = StaticArray(UInt64, POOL_CHANGES)
+
   # Reusable-capacity index for one (class, kind), owned by its class lock.
   # Store addresses, not dereferenceable cached ChunkHeader pointers: mappings
   # may disappear at a collection. Every pop resolves the address through the
@@ -87,9 +103,20 @@ module Gcry
     property capacity : Int32 = 0
     property count : Int32 = 0
     property next_index : Int32 = 0
-    property version : UInt64 = 0_u64
+    property extra_count = 0_u8
+    property probe_dormant : Bool = false
     property valid : Bool = false
     property blacklist_enabled : Bool = false
+
+    # Reserve the last four words of the existing mapping for drained changes.
+    # Inactive slots then need no extra storage inside every Heap object.
+    def candidate_capacity : Int32
+      capacity == 0 ? 0 : capacity - POOL_CHANGES
+    end
+
+    def extras : UInt64*
+      addresses + candidate_capacity
+    end
   end
 
   # One thread's cursors for one heap, `LibC.malloc`ed and zeroed. Reached
@@ -354,17 +381,25 @@ module Gcry
     # two clears — the control arm of regression 91 (`bitmap_free_block`).
     property bitmap_free_claim_guard : Bool = true
 
-    # A failed capacity search remains true until a free, sweep, or retirement
-    # publishes capacity for this (class, kind). The same generation invalidates
-    # the available-address index; neither cache owns or pins any chunk.
-    @bitmap_capacity_versions = uninitialized StaticArray(UInt64, POOL_SLOTS)
-    @bitmap_empty_versions = uninitialized StaticArray(UInt64, POOL_SLOTS)
+    # Each slot records a bounded set of changed mapping bases. A stopped-
+    # world sweep can interrupt a publisher or consumer between entries.
+    # A refill drains the pending addresses before searching so publications
+    # during discovery survive for the next refill.
+    MULTIPLE_POOL_CHUNKS = UInt64::MAX
+    @bitmap_changed_chunks = uninitialized StaticArray(PoolChanges, POOL_SLOTS)
+    @bitmap_directories = uninitialized StaticArray(BitmapClassDirectory, POOL_SLOTS)
     @bitmap_pool_indexes = uninitialized StaticArray(BitmapPoolIndex, POOL_SLOTS)
+    @bitmap_visit_counts = uninitialized StaticArray(UInt64, POOL_SLOTS)
     @bitmap_search_counts = uninitialized StaticArray(UInt64, POOL_SLOTS)
     @bitmap_search_skip_counts = uninitialized StaticArray(UInt64, POOL_SLOTS)
 
     def bitmap_pool_searches : UInt64
       @bitmap_search_counts.sum
+    end
+
+    # Chunks examined during pool discovery and dormant searches.
+    def bitmap_pool_chunk_visits : UInt64
+      @bitmap_visit_counts.sum
     end
 
     def bitmap_pool_search_skips : UInt64
@@ -377,7 +412,7 @@ module Gcry
     property pool_index_disabled : Bool = false
 
     private def bitmap_capacity_changed(chunk : ChunkHeader*) : Nil
-      bitmap_capacity_bump(bitmap_capacity_slot(chunk))
+      bitmap_publish_capacity(bitmap_capacity_slot(chunk), chunk.address)
     end
 
     @[AlwaysInline]
@@ -387,22 +422,56 @@ module Gcry
       slot
     end
 
-    private def bitmap_capacity_bump(slot : Int32) : Nil
-      # A signal can suspend an explicit free while the collector also frees
-      # this class. Atomic addition prevents losing either invalidation.
-      # Release/acquire publishes the preceding occupancy/ownership changes
-      # with the generation on weakly ordered CPUs as well as x86.
-      Atomic::Ops.atomicrmw(LLVM::AtomicRMWBinOp::Add,
-        @bitmap_capacity_versions.to_unsafe + slot, 1_u64,
-        LLVM::AtomicOrdering::Release, false)
+    private def bitmap_publish_capacity(slot : Int32, address : UInt64) : Nil
+      fields = (@bitmap_changed_chunks.to_unsafe + slot).as(UInt64*)
+      POOL_CHANGES.times do |i|
+        field = fields + i
+        old = Atomic::Ops.load(field, :monotonic, false)
+        while old == 0 || old == address || old == MULTIPLE_POOL_CHUNKS
+          value = old == MULTIPLE_POOL_CHUNKS ? old : address
+          old, ok = Atomic::Ops.cmpxchg(field, old, value, :release, :monotonic)
+          return if ok
+        end
+      end
+      Atomic::Ops.atomicrmw(:xchg, fields, MULTIPLE_POOL_CHUNKS, :release, false)
+    end
+
+    # A publisher needs only an address, even when a stop has unmapped its
+    # former chunk. Drain before discovery so a concurrent publication stays
+    # visible. The smallest pending address is last, beside the sorted cache.
+    private def bitmap_drain_changes(pool : BitmapPoolIndex*, slot : Int32) : Nil
+      fields = (@bitmap_changed_chunks.to_unsafe + slot).as(UInt64*)
+      extras = pool.value.extras
+      count = pool.value.extra_count.to_i
+      POOL_CHANGES.times do |i|
+        field = fields + i
+        next if Atomic::Ops.load(field, :acquire, false) == 0
+        changed = Atomic::Ops.atomicrmw(:xchg, field, 0_u64, :acquire, false)
+        next if changed == 0 || !pool.value.valid
+        if changed == MULTIPLE_POOL_CHUNKS
+          pool.value.valid = false
+        elsif !extras.to_slice(count).includes?(changed)
+          if count == POOL_CHANGES
+            pool.value.valid = false
+          else
+            extras[count] = changed
+            count += 1
+          end
+        end
+      end
+      if count != pool.value.extra_count
+        extras.to_slice(count).sort! { |a, b| b <=> a } if pool.value.valid && count > 1
+        pool.value.extra_count = count.to_u8
+      end
     end
 
     protected def bitmap_alloc_init : Nil
       @cursor_sets = StaticArray(CursorSet*, MAX_CURSOR_SETS).new(Pointer(CursorSet).null)
       @cursor_set_count = 0
+      @bitmap_directories = StaticArray(BitmapClassDirectory, POOL_SLOTS).new(BitmapClassDirectory.new)
       @bitmap_pool_indexes = StaticArray(BitmapPoolIndex, POOL_SLOTS).new(BitmapPoolIndex.new)
-      @bitmap_capacity_versions = StaticArray(UInt64, POOL_SLOTS).new(1_u64)
-      @bitmap_empty_versions = StaticArray(UInt64, POOL_SLOTS).new(0_u64)
+      @bitmap_changed_chunks = StaticArray(PoolChanges, POOL_SLOTS).new(PoolChanges.new(0_u64))
+      @bitmap_visit_counts = StaticArray(UInt64, POOL_SLOTS).new(0_u64)
       @bitmap_search_counts = StaticArray(UInt64, POOL_SLOTS).new(0_u64)
       @bitmap_search_skip_counts = StaticArray(UInt64, POOL_SLOTS).new(0_u64)
     end
@@ -584,6 +653,8 @@ module Gcry
     protected def destroy_cursor_sets : Nil
       i = 0
       while i < POOL_SLOTS
+        dir = @bitmap_directories.to_unsafe + i
+        LibC.free(dir.value.entries.as(Void*))
         pool = @bitmap_pool_indexes.to_unsafe + i
         unless pool.value.addresses.null?
           Gcry.os_unmap(pool.value.addresses.as(Void*), pool.value.capacity.to_u64 * 8)
@@ -718,7 +789,7 @@ module Gcry
         if hook = @cursor_retire_hook
           hook.call(chunk)
         end
-        bitmap_capacity_bump(slot) if publish
+        bitmap_publish_capacity(slot, chunk.address) if publish
       end
     end
 
@@ -1360,49 +1431,163 @@ module Gcry
       end
     end
 
-    # Cache all available chunks in ascending address order. A rebuild costs
-    # one heap walk plus a sort, amortized across the available chunks instead
-    # of repeating the heap walk for every exhausted allocation cursor.
+    private def bitmap_pool_member?(chunk : ChunkHeader*) : Bool
+      bitmap_alloc_chunk?(chunk) && chunk.value.bitmap_words != 0 && !ChunkHeader.reserve?(chunk)
+    end
+
+    # Allocate and copy before publishing the new pointer. If a mutator is
+    # stopped during growth, the collector can enumerate the old count through
+    # either pointer. No reader holds an entry buffer outside the list lock.
+    private def bitmap_directory_resize(dir : BitmapClassDirectory*, capacity : Int32) : Bool
+      old = dir.value.entries
+      entries = Pointer(ChunkHeader*).null
+      if capacity > 0
+        entries = LibC.malloc(LibC::SizeT.new(capacity.to_u64 * sizeof(ChunkHeader*))).as(ChunkHeader**)
+        return false if entries.null?
+        entries.copy_from(old, dir.value.count) unless dir.value.count == 0
+      end
+      Atomic::Ops.store(pointerof(dir.value.@entries), entries, :release, true)
+      dir.value.capacity = capacity
+      LibC.free(old.as(Void*))
+      true
+    end
+
+    private def bitmap_pool_link(chunk : ChunkHeader*) : Nil
+      dir = @bitmap_directories.to_unsafe + bitmap_capacity_slot(chunk)
+      count = dir.value.count
+      if dir.value.fallback
+        dir.value.count = count + 1
+        return
+      end
+      if count == dir.value.capacity
+        if count >= Int32::MAX // 2 || !bitmap_directory_resize(dir, Math.max(BitmapClassDirectory::MIN_CAPACITY, count * 2))
+          # Optional metadata OOM: the original live list still owns every
+          # mapping. Leave this slot searchable even if its directory is short.
+          dir.value.fallback = true
+          Atomic::Ops.fence(:sequentially_consistent, true)
+          bitmap_directory_resize(dir, 0)
+          dir.value.count = count + 1
+          return
+        end
+      end
+      ChunkHeader.set_pool_position(chunk, count)
+      dir.value.entries[count] = chunk
+      Atomic::Ops.store(pointerof(dir.value.@count), count + 1, :release, true)
+    end
+
+    private def bitmap_directory_position(dir : BitmapClassDirectory*, chunk : ChunkHeader*) : Int32
+      entries = dir.value.entries
+      at = ChunkHeader.pool_position(chunk).to_i64
+      while at < dir.value.count
+        return at.to_i32 if entries[at] == chunk
+        at += ChunkHeader::POOL_POSITION_STRIDE
+      end
+      -1
+    end
+
+    private def bitmap_pool_linked?(slot : Int32, chunk : ChunkHeader*) : Bool
+      dir = @bitmap_directories.to_unsafe + slot
+      if dir.value.fallback
+        each_chunk { |member| return true if member == chunk }
+        return false
+      end
+      bitmap_directory_position(dir, chunk) >= 0
+    end
+
+    private def bitmap_pool_unlink(chunk : ChunkHeader*) : Nil
+      dir = @bitmap_directories.to_unsafe + bitmap_capacity_slot(chunk)
+      if dir.value.fallback
+        remaining = dir.value.count - 1
+        dir.value.count = remaining
+        # Once the last unindexed mapping leaves, growth can be retried.
+        dir.value.fallback = false if remaining == 0
+        return
+      end
+      at = bitmap_directory_position(dir, chunk)
+      return if at < 0
+      last = dir.value.count - 1
+      if at != last
+        entries = dir.value.entries
+        moved = entries[last]
+        entries[at] = moved
+        ChunkHeader.set_pool_position(moved, at)
+      end
+      Atomic::Ops.store(pointerof(dir.value.@count), last, :release, true)
+    end
+
+    # After relinking refused releases, with the world running and the list lock held.
+    private def bitmap_trim_directories : Nil
+      @bitmap_directories.size.times do |slot|
+        dir = @bitmap_directories.to_unsafe + slot
+        next if dir.value.entries.null?
+        count = dir.value.count
+        if count == 0
+          bitmap_directory_resize(dir, 0)
+        elsif dir.value.capacity > BitmapClassDirectory::MIN_CAPACITY && count <= dir.value.capacity // 4
+          bitmap_directory_resize(dir, Math.max(BitmapClassDirectory::MIN_CAPACITY, Math.pw2ceil(count * 2)))
+        end
+      end
+    end
+
+    private def each_bitmap_pool_member(slot : Int32, &)
+      visited = 0_u64
+      begin
+        dir = @bitmap_directories.to_unsafe + slot
+        if dir.value.fallback
+          each_chunk do |chunk|
+            visited &+= 1
+            yield chunk if bitmap_pool_member?(chunk) && bitmap_capacity_slot(chunk) == slot
+          end
+        else
+          entries = dir.value.entries
+          dir.value.count.times do |at|
+            visited &+= 1
+            yield entries[at]
+          end
+        end
+      ensure
+        @bitmap_visit_counts[slot] &+= visited
+      end
+    end
+
+    # Cache eligible addresses in ascending order. Rebuild from this class's
+    # directory; the live list is the fallback if the directory ran out of memory.
     # Return a CURSOR-owned chunk: the STW sweep ignores the caller's class
     # lock, so ownership must survive the handoff to bitmap_refill_pool.
     protected def bitmap_take_pool_chunk(index : Int32, payload : UInt32,
                                          atomic : Bool) : ChunkHeader*
       slot = atomic ? index + SIZE_CLASS_COUNT : index
-      version = Atomic::Ops.load(@bitmap_capacity_versions.to_unsafe + slot,
-        LLVM::AtomicOrdering::Acquire, false)
       pool = @bitmap_pool_indexes.to_unsafe + slot
-      pool.value.valid = false if @pool_index_disabled
-      # Adding blacklist bits only removes capacity; each pop rechecks them.
-      # Disabling the blacklist can restore capacity, so a mode change rebuilds.
-      if pool.value.blacklist_enabled != @blacklist_enabled
-        pool.value.valid = false
-        @bitmap_empty_versions[slot] = 0_u64
-      end
-      if !pool.value.valid || pool.value.version != version
+      pool.value.valid = false if @pool_index_disabled || pool.value.blacklist_enabled != @blacklist_enabled
+      bitmap_drain_changes(pool, slot)
+      unless pool.value.valid
+        pool.value.extra_count = 0_u8
+        pool.value.probe_dormant = false
         pool.value.count = 0
         pool.value.next_index = 0
-        pool.value.valid = false
         @bitmap_search_counts[slot] &+= 1
         # First refill of this slot: size the index before the walk, so the
         # common case indexes on its first pass. Outside the list lock (below):
         # an mmap under that spinlock would stall every `map_chunk` and
         # `unlink_chunk` on other threads for the syscall.
         bitmap_pool_grow(pool, 1) if pool.value.capacity == 0
+        capacity = pool.value.candidate_capacity
         best = Pointer(ChunkHeader).null
         candidates = 0
         with_chunk_list_for_allocation do
-          each_chunk do |chunk|
+          each_bitmap_pool_member(slot) do |chunk|
+            pool.value.probe_dormant = true if ChunkHeader.dormant?(chunk)
             next unless bitmap_pool_candidate?(chunk, index, atomic)
             best = chunk if best.null? || chunk.address < best.address
             # Overflow is only counted here; the walk never allocates.
-            pool.value.addresses[candidates] = chunk.address if candidates < pool.value.capacity
+            pool.value.addresses[candidates] = chunk.address if candidates < capacity
             candidates += 1
           end
           # The overflow fallback keeps this pointer across the unlocked
           # metadata grow below. Pin it before releasing list protection.
-          ChunkHeader.set_cursor(best, true) if candidates > pool.value.capacity
+          ChunkHeader.set_cursor(best, true) if candidates > capacity
         end
-        if candidates > pool.value.capacity
+        if candidates > capacity
           # Grow now, outside the walk, so the next refill indexes fully. This
           # one falls back to the lowest-address search result. OOM in optional
           # metadata must not raise under the class lock: a failed grow leaves
@@ -1413,15 +1598,26 @@ module Gcry
         end
         pool.value.count = candidates
         pool.value.addresses.to_slice(candidates).sort! if candidates > 1
-        pool.value.version = version
         pool.value.blacklist_enabled = @blacklist_enabled
-        pool.value.valid = true
+        # Without a mapping, the next refill must rediscover any capacity.
+        pool.value.valid = capacity > 0
       end
 
-      while pool.value.next_index < pool.value.count
+      extras = pool.value.extras
+      loop do
         at = pool.value.next_index
-        pool.value.next_index = at + 1
-        address = pool.value.addresses[at]
+        n = pool.value.extra_count
+        extra = n > 0 ? extras[n - 1] : 0_u64
+        if extra != 0 && (at == pool.value.count || extra <= pool.value.addresses[at])
+          address = extra
+          extras[n - 1] = 0_u64
+          pool.value.extra_count = n - 1
+        elsif at < pool.value.count
+          address = pool.value.addresses[at]
+          pool.value.next_index = at + 1
+        else
+          break
+        end
         # A stale address is harmless only after this lookup. Do not cast it
         # to ChunkHeader* or read its flags before the live index accepts it.
         # The check and the CURSOR store are one hold of the list lock: the
@@ -1429,7 +1625,11 @@ module Gcry
         # lock held by a frozen thread makes no chunk dormant (`Heap#sweep`).
         with_chunk_list_for_allocation do
           if chunk = bitmap_indexed_chunk(address)
+            pool.value.probe_dormant = true if ChunkHeader.dormant?(chunk)
             if chunk.address == address && bitmap_pool_candidate?(chunk, index, atomic)
+              # Both the cache and the notifications can outlive detachment.
+              # The address index still includes chunks awaiting the flush.
+              next unless bitmap_pool_linked?(slot, chunk)
               if hook = @pool_take_hook
                 hook.call(chunk)
               end
@@ -1440,16 +1640,12 @@ module Gcry
         end
       end
 
-      if @bitmap_empty_versions[slot] == version
-        @bitmap_search_skip_counts[slot] &+= 1
-      else
-        # Dormant chunks need their own revive protocol: the data pages were
-        # discarded and must not be reused during a live flush walk.
+      if pool.value.probe_dormant
         revived, refused = bitmap_revive_dormant(index, atomic)
         return revived if revived
-        # Keep the entry version: a sweep may have happened while this thread
-        # was suspended. Its newer version must invalidate this result.
-        @bitmap_empty_versions[slot] = version unless refused
+        pool.value.probe_dormant = refused
+      else
+        @bitmap_search_skip_counts[slot] &+= 1
       end
       chunk = map_chunk(@small_chunk_bytes, index.to_u32,
         ChunkHeader::Flags::CURSOR | (atomic ? ChunkHeader::Flags::ATOMIC : 0_u32))
@@ -1526,7 +1722,7 @@ module Gcry
     # buffer in place.
     private def bitmap_pool_grow(pool : BitmapPoolIndex*, needed : Int32) : Bool
       capacity = pool.value.capacity == 0 ? 512 : pool.value.capacity
-      while capacity < needed
+      while capacity - POOL_CHANGES < needed
         return false if capacity > Int32::MAX // 2
         capacity *= 2
       end
@@ -1546,7 +1742,16 @@ module Gcry
     # writes. Same flag flip and byte accounting as the header path; free bytes
     # were never subtracted when the chunk went dormant, so none are added back.
     private def bitmap_revive_dormant(index : Int32, atomic : Bool) : {ChunkHeader*?, Bool}
-      chunk = dormant_chunk_for_allocation(index, false, atomic)
+      slot = atomic ? index + SIZE_CLASS_COUNT : index
+      chunk = Pointer(ChunkHeader).null
+      with_chunk_list_for_allocation do
+        each_bitmap_pool_member(slot) do |member|
+          if ChunkHeader.dormant?(member)
+            chunk = member
+            break
+          end
+        end
+      end
       return {nil, false} unless chunk
       # The post-STW flush walks dormant chunks and DONTNEEDs their pages
       # without a lock, so a chunk revived after it read the flag would
