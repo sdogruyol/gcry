@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **gcry builds against Crystal's next stdlib again.** Crystal master
+  (crystal-lang/crystal#17401, "Run main user code in Fiber") calls
+  `GC.set_stackbottom` with the thread's GC handle on every fiber resume,
+  and gcry only defined the form that takes a `Thread`, so no program using
+  gcry compiled against it. gcry now defines both. The std_spec job on
+  Crystal nightly stays red until crystal-lang/crystal#18161 gives
+  `gc/none` the same signature: ECR's `embed` builds a helper program with
+  `-Dgc_none` and without gcry. With that change applied locally, the
+  nightly suite passes under gcry.
+
 - **A large allocation that cannot succeed fails without a full
   collection first** (#58). `GC.malloc`, `GC.realloc` and the heap's own
   `malloc`/`realloc` mapped, failed, ran an emergency collection that scans

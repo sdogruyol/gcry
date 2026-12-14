@@ -1994,6 +1994,26 @@ module GC
     def self.set_stackbottom(thread : Thread, stack_bottom : Void*)
       return unless @@gcry_ready
       return unless thread.same?(Thread.current?)
+      set_own_stackbottom(stack_bottom)
+    end
+
+    # Boehm's form, a thread's GC handle (`Thread#gc_thread_handler`) for the
+    # thread. Crystal after 1.22 calls it from the thread pool on every resume
+    # (`Fiber::ExecutionContext::ThreadPool#resume`, crystal-lang/crystal
+    # #17401, 2026-11-25), always on the resuming thread. Its `gc/none.cr`
+    # declared only the `Thread` form, so nothing built against that stdlib
+    # with `-Dgc_none` compiled (std_spec on nightly, run 49270157482);
+    # crystal-lang/crystal#18161 gives it this signature instead. The
+    # `Thread` form above stays for 1.21 and 1.22. gcry's handle is null for
+    # every thread (`current_thread_stack_bottom`), so it cannot name another
+    # one; the bottom is taken as the calling thread's, which is what the one
+    # caller means, and a bottom for another thread would not be read anyway.
+    def self.set_stackbottom(thread_handle : Void*, stack_bottom : Void*)
+      set_own_stackbottom(stack_bottom)
+    end
+
+    private def self.set_own_stackbottom(stack_bottom : Void*) : Nil
+      return unless @@gcry_ready
       Gcry.default_heap.set_stackbottom(stack_bottom)
       {% unless flag?(:gcry_no_boehm_abi) %} Gcry::CAbi.note_stackbottom(stack_bottom) {% end %}
     end
