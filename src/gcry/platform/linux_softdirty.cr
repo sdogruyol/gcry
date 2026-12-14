@@ -4,6 +4,28 @@ require "c/unistd"
 lib LibC
   # Variadic as in glibc: the destination is read only with `MREMAP_FIXED`.
   fun mremap(old_address : Void*, old_size : SizeT, new_size : SizeT, flags : Int, ...) : Void*
+
+  # `struct sysinfo` (glibc and musl alike). `_f` is
+  # `20 - 2 * sizeof(long) - sizeof(int)` bytes: none on 64-bit targets, 8 on
+  # 32-bit ones; 8 here is a buffer the kernel may underfill, never overrun.
+  struct Sysinfo
+    uptime : Long
+    loads : StaticArray(ULong, 3)
+    totalram : ULong
+    freeram : ULong
+    sharedram : ULong
+    bufferram : ULong
+    totalswap : ULong
+    freeswap : ULong
+    procs : UShort
+    pad : UShort
+    totalhigh : ULong
+    freehigh : ULong
+    mem_unit : UInt
+    _f : StaticArray(Char, 8)
+  end
+
+  fun sysinfo(info : Sysinfo*) : Int
 end
 
 module Gcry
@@ -296,8 +318,18 @@ module Gcry
       {% end %}
     end
 
+    # Installed RAM plus swap in bytes, the most one writable private mapping
+    # can be under the heuristic overcommit mode (`Heap#large_mapping_hopeless?`).
+    # `UInt64::MAX` when `sysinfo` fails. Allocation-free.
+    def self.ram_and_swap_bytes : UInt64
+      info = uninitialized LibC::Sysinfo
+      return UInt64::MAX unless LibC.sysinfo(pointerof(info)) == 0
+      unit = info.mem_unit == 0 ? 1_u64 : info.mem_unit.to_u64
+      (info.totalram.to_u64 &+ info.totalswap.to_u64) &* unit
+    end
+
     # The first byte of `/proc/sys/vm/overcommit_memory`; 0 when unreadable.
-    private def self.overcommit_mode : Int32
+    def self.overcommit_mode : Int32
       fd = LibC.open("/proc/sys/vm/overcommit_memory", LibC::O_RDONLY)
       return 0 if fd < 0
       c = 0_u8

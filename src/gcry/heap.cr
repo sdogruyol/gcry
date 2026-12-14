@@ -1079,14 +1079,53 @@ module Gcry
     # limited that way). Asked at each reservation, which already costs a
     # mapping, so a limit set after start-up is honoured.
     private def address_space_unlimited? : Bool
+      address_space_limit == UInt64::MAX
+    end
+
+    # The soft `RLIMIT_AS` in bytes; `UInt64::MAX` when there is none, when it
+    # cannot be read, and off Linux.
+    private def address_space_limit : UInt64
       {% if flag?(:linux) %}
         rl = uninitialized LibC::Rlimit
         # 9 is `RLIMIT_AS` on every Linux architecture gcry builds for.
-        return true unless LibC.getrlimit(9, pointerof(rl)) == 0
-        rl.rlim_cur == LibC::RlimT::MAX
+        return UInt64::MAX unless LibC.getrlimit(9, pointerof(rl)) == 0
+        rl.rlim_cur == LibC::RlimT::MAX ? UInt64::MAX : rl.rlim_cur.to_u64
       {% else %}
-        true
+        UInt64::MAX
       {% end %}
+    end
+
+    # A large mapping of *rounded* bytes that no collection can make room
+    # for, so `allocate` fails it without the emergency collection (#58: a
+    # request for 123 GB paid a full `release_warm` collection, scanning the
+    # whole heap, every time before its `OutOfMemoryError`, which a caller
+    # can rescue and ask again). Each bound is one the mapping must fit and a
+    # collection cannot move:
+    #
+    # - what a large header records (`alloc_large` refuses it before any
+    #   `mmap`): a size just under 2^48 rounds up to it, so `allocate`'s own
+    #   check on the request does not catch it;
+    # - a finite `RLIMIT_AS`: a collection returns address space, but the
+    #   mapping alone, *rounded* plus its header page at least, is larger
+    #   than the limit;
+    # - RAM plus swap under the default heuristic overcommit
+    #   (`vm.overcommit_memory = 0`): the kernel refuses one writable private
+    #   mapping larger than that whatever is free (`__vm_enough_memory`;
+    #   older kernels compare with an estimate of free memory, which is no
+    #   larger).
+    #   Not under strict overcommit (2), whose commit limit a collection
+    #   frees room under and which `overcommit_ratio` can set above RAM plus
+    #   swap, nor under "always" (1), which refuses for address space only.
+    #
+    # Failure path only: a `getrlimit`, a `/proc` read and a `sysinfo` per
+    # refused mapping, none of which allocates.
+    private def large_mapping_hopeless?(rounded : UInt64) : Bool
+      return true if rounded >= BlockHeader::LARGE_SIZE_LIMIT
+      {% if flag?(:linux) %}
+        return true if rounded >= address_space_limit
+        return true if Platform.overcommit_mode == '0'.ord && rounded > Platform.ram_and_swap_bytes
+      {% end %}
+      false
     end
 
     # Address space of *extent* bytes for a large chunk, its first *mapped*
@@ -1789,12 +1828,15 @@ module Gcry
       raise OutOfMemoryError.new("heap destroyed") if @destroyed
       # No mapping can hold it, and the rounding below (a word, the large
       # header, a page) would overflow: Boehm saturates such a request and
-      # fails it, as this does. A literal bound: `Platform.host_page_size` is
-      # a lazily initialised constant on Linux, and reading it here put
-      # `__crystal_once` on the first allocation, made in `GC.init` before
-      # `Crystal.init_runtime` sets up `Crystal::Once`: every Linux process
-      # hung at start (CI, 2026-10-07).
-      if size > Int64::MAX.to_u64
+      # fails it, as this does. The bound is what a large header records
+      # (2^48), not `Int64::MAX`: `alloc_large` refuses anything from there
+      # on before any `mmap`, so failing it here also skips the automatic
+      # collection below, which nothing it frees could help (#58). A literal
+      # bound: `Platform.host_page_size` is a lazily initialised constant on
+      # Linux, and reading it here put `__crystal_once` on the first
+      # allocation, made in `GC.init` before `Crystal.init_runtime` sets up
+      # `Crystal::Once`: every Linux process hung at start (CI, 2026-10-07).
+      if size >= BlockHeader::LARGE_SIZE_LIMIT
         oom!("allocation too large:", size)
       end
 
@@ -1820,8 +1862,9 @@ module Gcry
         if user.null?
           # `map_chunk` returned null rather than raising under `@alloc_lock`;
           # the lock is gone by now, so the collection and the error both
-          # belong here.
-          oom!("mmap failed") unless retry_after_emergency_collect?
+          # belong here. No collection for a mapping none could make room for
+          # (`large_mapping_hopeless?`).
+          oom!("mmap failed") if large_mapping_hopeless?(rounded) || !retry_after_emergency_collect?
           user, dirty = alloc_large_counted(rounded, flags, recycle, clear, reserve)
           oom!("mmap failed") if user.null?
         end

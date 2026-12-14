@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A large allocation that cannot succeed fails without a full
+  collection first** (#58). `GC.malloc`, `GC.realloc` and the heap's own
+  `malloc`/`realloc` mapped, failed, ran an emergency collection that scans
+  the whole heap and releases warm pages, and only then raised
+  `OutOfMemoryError`, so a caller that rescued it and passed an unchecked
+  size paid that collection on every call. It is now skipped when nothing a
+  collection frees could make the mapping fit: from 2^48 bytes (what a large
+  block header records; requests from there on are now refused before any
+  collection, where the bound was `Int64::MAX`), above a finite
+  `RLIMIT_AS`, and on Linux above RAM plus swap under the default heuristic
+  overcommit (`vm.overcommit_memory = 0`). A request that could fit after
+  a collection still gets one. Regression 113.
+
 ## [0.40.0] - 2026-11-11
 
 > **0.39.0 and earlier have memory-safety bugs in the opt-in incremental and
